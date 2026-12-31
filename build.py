@@ -20,6 +20,7 @@ import feedparser
 SITE_TITLE = "Daily Feed"
 MAX_AGE_DAYS = 7
 MAX_PER_FEED = 5
+STAR_HOURS = 48
 SUMMARY_LENGTH = 200  # characters
 TIMEOUT_SECONDS = 15
 DISPLAY_TZ = ZoneInfo("America/Toronto")
@@ -40,11 +41,14 @@ h1 {{ margin: 0; }}
 ul {{ list-style: none; padding: 0; }}
 li {{ display: flex; gap: .5rem; padding: .75rem 0; border-top: 1px solid #8884; overflow-wrap: anywhere; }}
 li div {{ flex: 1; }}
-li button {{ flex: none; width: 2.75rem; height: 2.75rem; border: 0; font-size: 1.25rem; }}
+li nav {{ display: flex; flex-direction: column; }}
+li button {{ width: 2.75rem; height: 2.75rem; border: 0; font-size: 1.25rem; }}
 li.read div {{ opacity: .45; }}
 .hide-read li.read {{ display: none; }}
 button {{ background: none; color: inherit; font: inherit; border: 1px solid #8888; border-radius: .5rem; cursor: pointer; }}
-#hide-read {{ margin-top: .75rem; padding: .5rem .75rem; }}
+#hide-read {{ margin: .75rem .75rem 0 0; padding: .5rem .75rem; }}
+h2 {{ margin: 2rem 0 0; font-size: 1.25rem; }}
+[hidden] {{ display: none; }}
 #end {{ text-align: center; padding: 1.5rem 0; border-top: 1px solid #8884; }}
 li a {{ font-weight: 600; text-decoration: none; }}
 li a:hover {{ text-decoration: underline; }}
@@ -56,16 +60,21 @@ p {{ margin: .25rem 0 0; font-size: .9rem; }}
 <h1>{title}</h1>
 <small>Updated {updated} · Last {days} days · <a href="rss.xml">RSS</a></small>
 <button id="hide-read">Hide read</button>
+<a id="star-count" href="#starred" hidden></a>
 <ul>
 {items}
 </ul>
+<section id="starred" hidden>
+<h2>Starred</h2>
+<ul></ul>
+</section>
 <p id="end">You're all caught up.</p>
-<script>{script}</script>
+<script>const STAR_HOURS = {star_hours};{script}</script>
 </body>
 </html>
 """
 
-# Read marks live in the browser's localStorage, so they are per device.
+# Read marks and stars live in the browser's localStorage, so they are per device.
 SCRIPT = """
 const load = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
@@ -78,14 +87,48 @@ const links = new Set(items.map(li => li.dataset.link));
 const read = new Set(load("read", []).filter(link => links.has(link)));
 let hideRead = load("hideRead", false);
 const toggle = document.getElementById("hide-read");
+// Stars keep a copy of the article, so they outlast its time on the page.
+const stars = load("stars", {});
+const starred = document.getElementById("starred");
+const starCount = document.getElementById("star-count");
+
+function setButton(button, text, label) {
+  button.textContent = text;
+  button.ariaLabel = button.title = label;
+}
+
+function renderStars() {
+  for (const [link, star] of Object.entries(stars)) {
+    if (Date.now() - star.at >= STAR_HOURS * 3600000) delete stars[link];
+  }
+  const entries = Object.entries(stars);
+  starred.hidden = starCount.hidden = entries.length === 0;
+  starCount.textContent = `\u2605 ${entries.length} starred`;
+  starred.querySelector("ul").replaceChildren(...entries.map(([link, star]) => {
+    const li = document.createElement("li");
+    li.innerHTML = "<div><a></a><small></small><p></p></div><nav><button></button></nav>";
+    const a = li.querySelector("a");
+    a.href = link;
+    a.textContent = star.title;
+    const hours = Math.ceil(STAR_HOURS - (Date.now() - star.at) / 3600000);
+    li.querySelector("small").textContent = `${star.meta} \u00b7 ${hours}h left`;
+    li.querySelector("p").textContent = star.summary;
+    const button = li.querySelector("button");
+    setButton(button, "\u2605", "Remove star");
+    button.addEventListener("click", () => { delete stars[link]; render(); });
+    return li;
+  }));
+  save("stars", stars);
+}
 
 function render() {
+  renderStars();
   for (const li of items) {
     const isRead = read.has(li.dataset.link);
-    const button = li.querySelector("button");
+    const isStarred = li.dataset.link in stars;
     li.classList.toggle("read", isRead);
-    button.textContent = isRead ? "\u21ba" : "\u2713";
-    button.ariaLabel = button.title = isRead ? "Mark unread" : "Mark read";
+    setButton(li.querySelector(".mark"), isRead ? "\u21ba" : "\u2713", isRead ? "Mark unread" : "Mark read");
+    setButton(li.querySelector(".star"), isStarred ? "\u2605" : "\u2606", isStarred ? "Remove star" : "Star");
   }
   document.body.classList.toggle("hide-read", hideRead);
   toggle.textContent = hideRead ? "Show read" : "Hide read";
@@ -96,12 +139,23 @@ function render() {
 for (const li of items) {
   const link = li.dataset.link;
   li.querySelector("a").addEventListener("click", () => { read.add(link); render(); });
-  li.querySelector("button").addEventListener("click", () => {
+  li.querySelector(".star").addEventListener("click", () => {
+    if (link in stars) delete stars[link];
+    else stars[link] = {
+      title: li.querySelector("a").textContent,
+      meta: li.querySelector("small").textContent,
+      summary: li.querySelector("p")?.textContent ?? "",
+      at: Date.now(),
+    };
+    render();
+  });
+  li.querySelector(".mark").addEventListener("click", () => {
     read.has(link) ? read.delete(link) : read.add(link);
     render();
   });
 }
 toggle.addEventListener("click", () => { hideRead = !hideRead; render(); });
+document.addEventListener("visibilitychange", render);  // drop expired stars in a tab left open
 render();
 """
 
@@ -173,13 +227,14 @@ def render_html(articles, now):
         f'<li data-link="{escape(a["link"])}"><div><a href="{escape(a["link"])}">{escape(a["title"])}</a>'
         f'<small>{escape(a["source"])} · {a["date"].astimezone(DISPLAY_TZ):%b %d, %Y}</small>'
         + (f'<p>{escape(a["summary"])}</p>' if a["summary"] else "")
-        + "</div><button></button></li>"
+        + '</div><nav><button class="star"></button><button class="mark"></button></nav></li>'
         for a in articles
     )
     return PAGE.format(
         title=escape(SITE_TITLE),
         updated=f"{now.astimezone(DISPLAY_TZ):%b %d, %Y %H:%M %Z}",
         days=MAX_AGE_DAYS,
+        star_hours=STAR_HOURS,
         script=SCRIPT,
         items=items or "<li>No recent articles.</li>",
     )
