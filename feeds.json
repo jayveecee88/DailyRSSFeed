@@ -9,5 +9,7 @@
   { "name": "Of Dollars and Data", "url": "https://ofdollarsanddata.com/feed/" },
   { "name": "Psychology Today", "url": "https://www.psychologytoday.com/ca/front/feed" },
   { "name": "Jalopnik", "url": "https://www.jalopnik.com/feed/"},
+  { "name": "RealGM", "url": "https://realgm.com" },
+  { "name": "Fansided", "url": "https://fansided.com/nba/feed" },
   { "name": "Cal Newport", "url": "https://calnewport.com/feed/" }
 ]
