@@ -4,7 +4,9 @@ import json
 import os
 import re
 import sys
+import textwrap
 import xml.etree.ElementTree as ET
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -17,6 +19,8 @@ import feedparser
 
 SITE_TITLE = "Daily Feed"
 MAX_AGE_DAYS = 7
+MAX_PER_FEED = 5
+SUMMARY_LENGTH = 200  # characters
 TIMEOUT_SECONDS = 15
 DISPLAY_TZ = ZoneInfo("America/Toronto")
 SITE_URL = os.environ.get("SITE_URL", "http://localhost:8000")  # set by deploy.yml
@@ -34,21 +38,80 @@ PAGE = """<!doctype html>
 body {{ font: 1rem/1.5 system-ui, sans-serif; max-width: 42rem; margin: 0 auto; padding: 1.5rem 1rem; }}
 h1 {{ margin: 0; }}
 ul {{ list-style: none; padding: 0; }}
-li {{ padding: .75rem 0; border-top: 1px solid #8884; overflow-wrap: anywhere; }}
+li {{ display: flex; gap: .5rem; padding: .75rem 0; border-top: 1px solid #8884; overflow-wrap: anywhere; }}
+li div {{ flex: 1; }}
+li button {{ flex: none; width: 2.75rem; height: 2.75rem; border: 0; font-size: 1.25rem; }}
+li.read div {{ opacity: .45; }}
+.hide-read li.read {{ display: none; }}
+button {{ background: none; color: inherit; font: inherit; border: 1px solid #8888; border-radius: .5rem; cursor: pointer; }}
+#hide-read {{ margin-top: .75rem; padding: .5rem .75rem; }}
+#end {{ text-align: center; padding: 1.5rem 0; border-top: 1px solid #8884; }}
 li a {{ font-weight: 600; text-decoration: none; }}
 li a:hover {{ text-decoration: underline; }}
 small {{ display: block; opacity: .75; }}
+p {{ margin: .25rem 0 0; font-size: .9rem; }}
 </style>
 </head>
 <body>
 <h1>{title}</h1>
 <small>Updated {updated} · Last {days} days · <a href="rss.xml">RSS</a></small>
+<button id="hide-read">Hide read</button>
 <ul>
 {items}
 </ul>
+<p id="end">You're all caught up.</p>
+<script>{script}</script>
 </body>
 </html>
 """
+
+# Read marks live in the browser's localStorage, so they are per device.
+SCRIPT = """
+const load = (key, fallback) => {
+  try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
+};
+const save = (key, value) => {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
+};
+const items = [...document.querySelectorAll("li[data-link]")];
+const links = new Set(items.map(li => li.dataset.link));
+const read = new Set(load("read", []).filter(link => links.has(link)));
+let hideRead = load("hideRead", false);
+const toggle = document.getElementById("hide-read");
+
+function render() {
+  for (const li of items) {
+    const isRead = read.has(li.dataset.link);
+    const button = li.querySelector("button");
+    li.classList.toggle("read", isRead);
+    button.textContent = isRead ? "\u21ba" : "\u2713";
+    button.ariaLabel = button.title = isRead ? "Mark unread" : "Mark read";
+  }
+  document.body.classList.toggle("hide-read", hideRead);
+  toggle.textContent = hideRead ? "Show read" : "Hide read";
+  save("read", [...read]);
+  save("hideRead", hideRead);
+}
+
+for (const li of items) {
+  const link = li.dataset.link;
+  li.querySelector("a").addEventListener("click", () => { read.add(link); render(); });
+  li.querySelector("button").addEventListener("click", () => {
+    read.has(link) ? read.delete(link) : read.add(link);
+    render();
+  });
+}
+toggle.addEventListener("click", () => { hideRead = !hideRead; render(); });
+render();
+"""
+
+
+def summarize(html):
+    """Turn a feed description into short plain text."""
+    text = re.sub(r"</p>|<br[^>]*>", " ", html)
+    text = unescape(re.sub(r"<[^>]+>", "", text))
+    text = re.sub(r"The post .* appeared first on .*", "", text, flags=re.DOTALL)  # WordPress footer
+    return textwrap.shorten(text, SUMMARY_LENGTH, placeholder="…")
 
 
 def fetch(feed):
@@ -71,6 +134,7 @@ def fetch(feed):
             "title": title or link,
             "link": link,
             "source": feed["name"],
+            "summary": summarize(entry.get("summary", "")),
             "date": datetime.fromtimestamp(calendar.timegm(date), timezone.utc),
         })
     return articles
@@ -94,16 +158,29 @@ def fetch_all(feeds):
     return articles
 
 
+def limit_per_feed(articles):
+    """Keep the first MAX_PER_FEED articles from each source."""
+    seen, kept = Counter(), []
+    for a in articles:
+        seen[a["source"]] += 1
+        if seen[a["source"]] <= MAX_PER_FEED:
+            kept.append(a)
+    return kept
+
+
 def render_html(articles, now):
     items = "\n".join(
-        f'<li><a href="{escape(a["link"])}">{escape(a["title"])}</a>'
-        f'<small>{escape(a["source"])} · {a["date"].astimezone(DISPLAY_TZ):%b %d, %Y}</small></li>'
+        f'<li data-link="{escape(a["link"])}"><div><a href="{escape(a["link"])}">{escape(a["title"])}</a>'
+        f'<small>{escape(a["source"])} · {a["date"].astimezone(DISPLAY_TZ):%b %d, %Y}</small>'
+        + (f'<p>{escape(a["summary"])}</p>' if a["summary"] else "")
+        + "</div><button></button></li>"
         for a in articles
     )
     return PAGE.format(
         title=escape(SITE_TITLE),
         updated=f"{now.astimezone(DISPLAY_TZ):%b %d, %Y %H:%M %Z}",
         days=MAX_AGE_DAYS,
+        script=SCRIPT,
         items=items or "<li>No recent articles.</li>",
     )
 
@@ -120,6 +197,7 @@ def render_rss(articles, now):
         ET.SubElement(item, "title").text = f"{a['title']} ({a['source']})"
         ET.SubElement(item, "link").text = a["link"]
         ET.SubElement(item, "guid").text = a["link"]
+        ET.SubElement(item, "description").text = escape(a["summary"])  # RSS descriptions are HTML
         ET.SubElement(item, "pubDate").text = format_datetime(a["date"])
     return ET.tostring(rss, encoding="utf-8", xml_declaration=True)
 
@@ -130,6 +208,7 @@ def main():
     feeds = json.loads(Path("feeds.json").read_text(encoding="utf-8"))
     articles = [a for a in fetch_all(feeds) if cutoff <= a["date"] <= now]
     articles.sort(key=lambda a: a["date"], reverse=True)
+    articles = limit_per_feed(articles)
 
     OUTPUT_DIR.mkdir(exist_ok=True)
     (OUTPUT_DIR / "index.html").write_text(render_html(articles, now), encoding="utf-8")
