@@ -2,7 +2,9 @@ name: Build and deploy feed
 
 on:
   schedule:
-    - cron: "0 6 * * *"
+    - cron: "17 5 * * *"
+      timezone: "America/Toronto"
+    - cron: "43 6 * * *"
       timezone: "America/Toronto"
   workflow_dispatch:
 
